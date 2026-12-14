@@ -10,11 +10,11 @@ require (
 	github.com/vultr/metadata v1.1.0
 	golang.org/x/oauth2 v0.36.0
 	golang.org/x/sync v0.22.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.49.0
 	google.golang.org/grpc v1.82.1
 	google.golang.org/protobuf v1.36.11
-	k8s.io/mount-utils v0.36.2
-	k8s.io/utils v0.0.0-20260210185600-b8788abfbbc2
+	k8s.io/mount-utils v0.37.4
+	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 )
 
 require (
