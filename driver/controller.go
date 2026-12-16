@@ -129,7 +129,7 @@ func (c *VultrControllerServer) CreateVolume(ctx context.Context, req *csi.Creat
 		return nil, status.Errorf(codes.Internal, "CreateVolume: could not retrieve existing storage. %v", err.Error())
 	}
 	if curVolume == nil {
-		storages, listErr := vultrstorage.ListAllStorages(ctx, c.Driver.client)
+		storages, listErr := vultrstorage.FindStoragesByName(ctx, c.Driver.client, req.Name)
 		if listErr != nil {
 			return nil, status.Errorf(codes.Internal, "CreateVolume: could not retrieve list of storages. %v", listErr.Error())
 		}

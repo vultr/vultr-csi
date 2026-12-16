@@ -225,6 +225,37 @@ func ListAllStorages(ctx context.Context, client *govultr.Client) ([]VultrStorag
 	return allStorages, nil
 }
 
+// FindStoragesByName retrieves the label filtered list results of available storage types and
+// returns the VultrStorage objects for further processing.
+func FindStoragesByName(ctx context.Context, client *govultr.Client, name string) ([]VultrStorage, error) {
+	var allStorages []VultrStorage
+	for _, storageType := range StorageTypes {
+		sh, err := NewVultrStorageHandler(client, storageType, "", true)
+		if err != nil {
+			return nil, fmt.Errorf("FindStoragesByName cannot initialize vultr storage handler. %v", err)
+		}
+
+		listOptions := &govultr.ListOptions{Label: name}
+
+		for {
+			storages, meta, err := sh.Operations.List(ctx, listOptions)
+			if err != nil {
+				return nil, fmt.Errorf("FindStoragesByName cannot retrieve volumes. %v", err)
+			}
+
+			allStorages = append(allStorages, storages...)
+
+			if meta.Links.Next != "" {
+				listOptions.Cursor = meta.Links.Next
+				continue
+			}
+			break
+		}
+	}
+
+	return allStorages, nil
+}
+
 // Block Storage ==============================================================
 
 // VultrBlockStorageHandler implements the Operations interface on the
