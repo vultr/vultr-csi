@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -33,11 +34,63 @@ var _ csi.NodeServer = &VultrNodeServer{}
 type VultrNodeServer struct {
 	csi.UnimplementedNodeServer
 	Driver *VultrDriver
+
+	// OS seams, overridable in tests
+	linkBySerial      func(serial string) error
+	resolveDevicePath func(mountVolName string) (string, error)
+	isBlockDevice     func(path string) (bool, error)
+	getBlockSizeBytes func(path string) (int64, error)
 }
 
 // NewVultrNodeDriver provides a VultrNodeServer
 func NewVultrNodeDriver(driver *VultrDriver) *VultrNodeServer {
-	return &VultrNodeServer{Driver: driver}
+	return &VultrNodeServer{
+		Driver:            driver,
+		linkBySerial:      vultrdevice.LinkBySerial,
+		resolveDevicePath: defaultResolveDevicePath,
+		isBlockDevice:     defaultIsBlockDevice,
+		getBlockSizeBytes: defaultGetBlockSizeBytes,
+	}
+}
+
+// defaultResolveDevicePath resolves the /dev/disk/by-id/virtio-<serial>
+// symlink to the canonical kernel device path (e.g. /dev/vdb).
+func defaultResolveDevicePath(mountVolName string) (string, error) {
+	return resolveDevicePathIn(diskPath, mountVolName)
+}
+
+func resolveDevicePathIn(dir, mountVolName string) (string, error) {
+	byIDPath := filepath.Join(dir, diskPrefix+mountVolName)
+	resolved, err := filepath.EvalSymlinks(byIDPath)
+	if err != nil {
+		return "", fmt.Errorf("could not resolve device symlink %q: %w", byIDPath, err)
+	}
+	return resolved, nil
+}
+
+// defaultIsBlockDevice reports whether path (following symlinks) is a block
+// device node. Errors from stat, including not-exist, are returned as-is.
+func defaultIsBlockDevice(path string) (bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	mode := fi.Mode()
+	return mode&os.ModeDevice != 0 && mode&os.ModeCharDevice == 0, nil
+}
+
+// defaultGetBlockSizeBytes returns the size in bytes of the file at path by
+// seeking to its end. For a block device this is served by the kernel's
+// blkdev_llseek, yielding the device capacity without ioctls or external
+// binaries.
+func defaultGetBlockSizeBytes(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	return f.Seek(0, io.SeekEnd)
 }
 
 // NodeStageVolume perpares the node for the new volume to be mounted. This is
@@ -97,7 +150,7 @@ func (n *VultrNodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStag
 	switch storageType {
 	case "block":
 		// check and create link for block device if it does not exist
-		if err := vultrdevice.LinkBySerial(mountVolName); err != nil {
+		if err := n.linkBySerial(mountVolName); err != nil {
 			return nil, status.Errorf(
 				codes.Internal,
 				"NodeStageVolume: device for block volume %q is not accesible with serial %q: %v",
