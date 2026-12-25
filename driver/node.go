@@ -21,7 +21,8 @@ const (
 	diskPath   = "/dev/disk/by-id"
 	diskPrefix = "virtio-"
 
-	mkDirMode = 0750
+	mkDirMode      = 0750
+	targetFileMode = 0660
 
 	maxVolumesPerNode = 11
 
@@ -348,9 +349,8 @@ func (n *VultrNodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUn
 		"staging-target-path": req.StagingTargetPath,
 	}).Info("NodeUnstageVolume: called")
 
-	err := mountutils.CleanupMountPoint(req.StagingTargetPath, n.Driver.mounter, true)
-	if err != nil {
-		return nil, err
+	if err := mountutils.CleanupMountPoint(req.StagingTargetPath, n.Driver.mounter, true); err != nil {
+		return nil, status.Errorf(codes.Internal, "NodeUnstageVolume: failed to clean up staging target path %q: %v", req.StagingTargetPath, err)
 	}
 
 	n.Driver.log.Info("NodeUnstageVolume: volume unstaged")
@@ -371,6 +371,10 @@ func (n *VultrNodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePu
 		return nil, status.Error(codes.InvalidArgument, "Target Path must be provided")
 	}
 
+	if req.VolumeCapability == nil {
+		return nil, status.Error(codes.InvalidArgument, "Volume Capability must be provided")
+	}
+
 	log := n.Driver.log.WithFields(logrus.Fields{
 		"volume_id":           req.VolumeId,
 		"staging_target_path": req.StagingTargetPath,
@@ -383,30 +387,116 @@ func (n *VultrNodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePu
 		options = append(options, "ro")
 	}
 
-	mnt := req.VolumeCapability.GetMount()
-
-	mountFlags := mnt.GetMountFlags()
-	if len(mountFlags) != 0 {
-		options = append(options, mountFlags...)
+	switch req.VolumeCapability.GetAccessType().(type) {
+	case *csi.VolumeCapability_Block:
+		if err := n.publishRawBlockVolume(log, req, options); err != nil {
+			return nil, err
+		}
+	case *csi.VolumeCapability_Mount:
+		if err := n.publishFilesystemVolume(log, req, options); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, status.Error(codes.InvalidArgument, "NodePublishVolume: unsupported volume capability access type")
 	}
+
+	log.Info("NodePublishVolume: published")
+	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// publishRawBlockVolume bind-mounts the block device node onto TargetPath.
+// Kubelet requires TargetPath to be a file (it later bind-mounts it onto its
+// own device map file), so it must never be created as a directory.
+func (n *VultrNodeServer) publishRawBlockVolume(log *logrus.Entry, req *csi.NodePublishVolumeRequest, options []string) error {
+	publishContext := req.GetPublishContext()
+	if storageType := storageTypeFromContext(publishContext); storageType != "block" {
+		return status.Errorf(codes.InvalidArgument, "NodePublishVolume: raw block volume mode is not supported for storage type %q", storageType)
+	}
+
+	source, err := n.ensureBlockDevice("NodePublishVolume", publishContext["mount_vol_name"])
+	if err != nil {
+		return err
+	}
+
+	target := req.TargetPath
+	if err := os.MkdirAll(filepath.Dir(target), mkDirMode); err != nil {
+		return status.Errorf(codes.Internal, "NodePublishVolume: failed to create parent directory for %q: %v", target, err)
+	}
+
+	mounted, err := n.isTargetMounted(target)
+	if err != nil {
+		return status.Errorf(codes.Internal, "NodePublishVolume: failed to check mount point %q: %v", target, err)
+	}
+	if mounted {
+		log.WithField("volume_mode", volumeModeBlock).Info("NodePublishVolume: target path is already mounted")
+		return nil
+	}
+
+	file, err := os.OpenFile(target, os.O_CREATE, targetFileMode)
+	if err != nil {
+		return status.Errorf(codes.Internal, "NodePublishVolume: failed to create target file %q: %v", target, err)
+	}
+	if err := file.Close(); err != nil {
+		return status.Errorf(codes.Internal, "NodePublishVolume: failed to close target file %q: %v", target, err)
+	}
+
+	log.WithFields(logrus.Fields{
+		"volume_mode":   volumeModeBlock,
+		"source_path":   source,
+		"mount_options": options,
+	}).Info("NodePublishVolume: bind-mounting raw block device")
+
+	if err := n.Driver.mounter.Mount(source, target, "", options); err != nil {
+		if removeErr := os.Remove(target); removeErr != nil && !os.IsNotExist(removeErr) {
+			log.Warnf("NodePublishVolume: failed to remove target file %q after mount error: %v", target, removeErr)
+		}
+		return status.Errorf(codes.Internal, "NodePublishVolume: failed to bind-mount block device %q to %q: %v", source, target, err)
+	}
+
+	return nil
+}
+
+// publishFilesystemVolume bind-mounts the staged filesystem onto TargetPath.
+func (n *VultrNodeServer) publishFilesystemVolume(log *logrus.Entry, req *csi.NodePublishVolumeRequest, options []string) error {
+	mnt := req.VolumeCapability.GetMount()
+	options = append(options, mnt.GetMountFlags()...)
 
 	fsType := mnt.GetFsType()
 	if fsType == "" {
 		fsType = "ext4"
 	}
 
-	err := os.MkdirAll(req.TargetPath, mkDirMode)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+	if err := os.MkdirAll(req.TargetPath, mkDirMode); err != nil {
+		return status.Error(codes.Internal, err.Error())
 	}
 
-	err = n.Driver.mounter.Mount(req.StagingTargetPath, req.TargetPath, fsType, options)
+	mounted, err := n.isTargetMounted(req.TargetPath)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return status.Errorf(codes.Internal, "NodePublishVolume: failed to check mount point %q: %v", req.TargetPath, err)
+	}
+	if mounted {
+		log.WithField("volume_mode", volumeModeFilesystem).Info("NodePublishVolume: target path is already mounted")
+		return nil
 	}
 
-	n.Driver.log.Info("NodePublishVolume: published")
-	return &csi.NodePublishVolumeResponse{}, nil
+	if err := n.Driver.mounter.Mount(req.StagingTargetPath, req.TargetPath, fsType, options); err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+
+	return nil
+}
+
+// isTargetMounted reports whether target is a mount point. A missing target
+// is reported as not mounted.
+func (n *VultrNodeServer) isTargetMounted(target string) (bool, error) {
+	mounted, err := n.Driver.mounter.IsMountPoint(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return mounted, nil
 }
 
 // NodeUnpublishVolume allows the volume to be unpublished
@@ -424,9 +514,8 @@ func (n *VultrNodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.Node
 		"target-path": req.TargetPath,
 	}).Info("NodeUnpublishVolume: called")
 
-	err := mountutils.CleanupMountPoint(req.TargetPath, n.Driver.mounter, true)
-	if err != nil {
-		return nil, err
+	if err := mountutils.CleanupMountPoint(req.TargetPath, n.Driver.mounter, true); err != nil {
+		return nil, status.Errorf(codes.Internal, "NodeUnpublishVolume: failed to clean up target path %q: %v", req.TargetPath, err)
 	}
 
 	n.Driver.log.Info("NodeUnpublishVolume: unpublished")

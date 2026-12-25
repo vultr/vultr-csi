@@ -375,3 +375,277 @@ func TestNodeStageVolumeRejectsUnknownStorageType(t *testing.T) {
 		t.Fatalf("expected InvalidArgument, got: %v", err)
 	}
 }
+
+// failingMounter is a FakeMounter whose Mount always fails.
+type failingMounter struct {
+	*mountutils.FakeMounter
+}
+
+func (f *failingMounter) Mount(source, target, fstype string, options []string) error {
+	return errors.New("mount failed")
+}
+
+func newRawBlockPublishNode(t *testing.T, mounter mountutils.Interface) *VultrNodeServer {
+	t.Helper()
+	node := newTestNodeServer(t, mounter)
+	node.isBlockDevice = func(string) (bool, error) { return true, nil }
+	return node
+}
+
+func newPublishRequest(t *testing.T, storageType string, capability *csi.VolumeCapability) *csi.NodePublishVolumeRequest {
+	t.Helper()
+	dir := realPath(t, t.TempDir())
+	return &csi.NodePublishVolumeRequest{
+		VolumeId:          testVolumeID,
+		StagingTargetPath: filepath.Join(dir, "staging"),
+		TargetPath:        filepath.Join(dir, "publish", "pod-uid"),
+		PublishContext: map[string]string{
+			"mount_vol_name": testMountVolName,
+			"storage_type":   storageType,
+		},
+		VolumeCapability: capability,
+	}
+}
+
+func mountPointFor(mounter *mountutils.FakeMounter, target string) *mountutils.MountPoint {
+	mps, _ := mounter.List()
+	for i := range mps {
+		if mps[i].Path == target {
+			return &mps[i]
+		}
+	}
+	return nil
+}
+
+func hasOption(opts []string, want string) bool {
+	for _, opt := range opts {
+		if opt == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNodePublishVolumeRawBlockCreatesFileAndBindMounts(t *testing.T) {
+	mounter := mountutils.NewFakeMounter(nil)
+	node := newRawBlockPublishNode(t, mounter)
+	req := newPublishRequest(t, "block", blockVolumeCapability())
+
+	if _, err := node.NodePublishVolume(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	fi, err := os.Stat(req.TargetPath)
+	if err != nil {
+		t.Fatalf("expected target path to exist: %v", err)
+	}
+	if !fi.Mode().IsRegular() {
+		t.Fatalf("expected target path to be a regular file, got mode %v", fi.Mode())
+	}
+
+	log := mounter.GetLog()
+	if len(log) != 1 || log[0].Action != mountutils.FakeActionMount || log[0].Source != testDevicePath ||
+		log[0].Target != req.TargetPath || log[0].FSType != "" {
+		t.Fatalf("expected one bind mount of %q onto %q with empty fstype, got %+v", testDevicePath, req.TargetPath, log)
+	}
+	mp := mountPointFor(mounter, req.TargetPath)
+	if mp == nil || !hasOption(mp.Opts, "bind") || hasOption(mp.Opts, "ro") {
+		t.Fatalf("expected rw bind mount options, got %+v", mp)
+	}
+	if calls := fakeExecOf(node).CommandCalls; calls != 0 {
+		t.Fatalf("expected no exec commands for raw block publish, got %d", calls)
+	}
+}
+
+func TestNodePublishVolumeRawBlockReadOnlyAppendsRO(t *testing.T) {
+	mounter := mountutils.NewFakeMounter(nil)
+	node := newRawBlockPublishNode(t, mounter)
+	req := newPublishRequest(t, "block", blockVolumeCapability())
+	req.Readonly = true
+
+	if _, err := node.NodePublishVolume(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	mp := mountPointFor(mounter, req.TargetPath)
+	if mp == nil || !hasOption(mp.Opts, "bind") || !hasOption(mp.Opts, "ro") {
+		t.Fatalf("expected bind,ro mount options, got %+v", mp)
+	}
+}
+
+func TestNodePublishVolumeRawBlockIsIdempotent(t *testing.T) {
+	req := newPublishRequest(t, "block", blockVolumeCapability())
+	if err := os.MkdirAll(filepath.Dir(req.TargetPath), 0750); err != nil {
+		t.Fatalf("failed to create parent: %v", err)
+	}
+	if err := os.WriteFile(req.TargetPath, nil, 0600); err != nil {
+		t.Fatalf("failed to create target file: %v", err)
+	}
+	mounter := mountutils.NewFakeMounter([]mountutils.MountPoint{{Device: testDevicePath, Path: req.TargetPath}})
+	node := newRawBlockPublishNode(t, mounter)
+
+	if _, err := node.NodePublishVolume(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if log := mounter.GetLog(); len(log) != 0 {
+		t.Fatalf("expected no new mount actions on retry, got %+v", log)
+	}
+}
+
+func TestNodePublishVolumeRawBlockCleansUpTargetFileOnMountFailure(t *testing.T) {
+	node := newRawBlockPublishNode(t, &failingMounter{mountutils.NewFakeMounter(nil)})
+	req := newPublishRequest(t, "block", blockVolumeCapability())
+
+	_, err := node.NodePublishVolume(context.Background(), req)
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected Internal, got: %v", err)
+	}
+	if _, err := os.Stat(req.TargetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected target file to be removed after mount failure, got: %v", err)
+	}
+}
+
+func TestNodePublishVolumeRawBlockRejectsVFS(t *testing.T) {
+	mounter := mountutils.NewFakeMounter(nil)
+	node := newRawBlockPublishNode(t, mounter)
+	req := newPublishRequest(t, "vfs", blockVolumeCapability())
+
+	if _, err := node.NodePublishVolume(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument, got: %v", err)
+	}
+	if _, err := os.Stat(req.TargetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no target path to be created, got: %v", err)
+	}
+}
+
+func TestNodePublishVolumeRawBlockMissingMountVolName(t *testing.T) {
+	node := newRawBlockPublishNode(t, mountutils.NewFakeMounter(nil))
+	req := newPublishRequest(t, "block", blockVolumeCapability())
+	delete(req.PublishContext, "mount_vol_name")
+
+	if _, err := node.NodePublishVolume(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument, got: %v", err)
+	}
+}
+
+func TestNodePublishVolumeRequiresArguments(t *testing.T) {
+	node := newRawBlockPublishNode(t, mountutils.NewFakeMounter(nil))
+
+	for name, mutate := range map[string]func(*csi.NodePublishVolumeRequest){
+		"volume id":    func(r *csi.NodePublishVolumeRequest) { r.VolumeId = "" },
+		"staging path": func(r *csi.NodePublishVolumeRequest) { r.StagingTargetPath = "" },
+		"target path":  func(r *csi.NodePublishVolumeRequest) { r.TargetPath = "" },
+		"capability":   func(r *csi.NodePublishVolumeRequest) { r.VolumeCapability = nil },
+		"access type": func(r *csi.NodePublishVolumeRequest) {
+			r.VolumeCapability = &csi.VolumeCapability{AccessMode: blockVolumeCapability().AccessMode}
+		},
+	} {
+		req := newPublishRequest(t, "block", blockVolumeCapability())
+		mutate(req)
+		if _, err := node.NodePublishVolume(context.Background(), req); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("missing %s: expected InvalidArgument, got: %v", name, err)
+		}
+	}
+}
+
+func TestNodePublishVolumeFilesystemCreatesDirAndIsIdempotent(t *testing.T) {
+	req := newPublishRequest(t, "block", mountVolumeCapability(""))
+	if err := os.MkdirAll(req.StagingTargetPath, 0750); err != nil {
+		t.Fatalf("failed to create staging path: %v", err)
+	}
+	mounter := mountutils.NewFakeMounter([]mountutils.MountPoint{{Device: testDevicePath, Path: req.StagingTargetPath, Type: "ext4"}})
+	node := newTestNodeServer(t, mounter)
+
+	for i := 0; i < 2; i++ {
+		if _, err := node.NodePublishVolume(context.Background(), req); err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+	}
+
+	if fi, err := os.Stat(req.TargetPath); err != nil || !fi.IsDir() {
+		t.Fatalf("expected target path to be a directory, got %v, %v", fi, err)
+	}
+	log := mounter.GetLog()
+	// FakeMounter resolves a bind mount's source to the staged device
+	if len(log) != 1 || log[0].Source != testDevicePath || log[0].Target != req.TargetPath || log[0].FSType != "ext4" {
+		t.Fatalf("expected exactly one ext4 bind mount onto %q, got %+v", req.TargetPath, log)
+	}
+	if mp := mountPointFor(mounter, req.TargetPath); mp == nil || !hasOption(mp.Opts, "bind") {
+		t.Fatalf("expected bind mount options, got %+v", mp)
+	}
+}
+
+func TestNodeUnpublishVolumeRawBlockRemovesFile(t *testing.T) {
+	req := newPublishRequest(t, "block", blockVolumeCapability())
+	if err := os.MkdirAll(filepath.Dir(req.TargetPath), 0750); err != nil {
+		t.Fatalf("failed to create parent: %v", err)
+	}
+	if err := os.WriteFile(req.TargetPath, nil, 0600); err != nil {
+		t.Fatalf("failed to create target file: %v", err)
+	}
+	mounter := mountutils.NewFakeMounter([]mountutils.MountPoint{{Device: testDevicePath, Path: req.TargetPath}})
+	node := newTestNodeServer(t, mounter)
+	unpublish := &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: req.TargetPath}
+
+	for i := 0; i < 2; i++ {
+		if _, err := node.NodeUnpublishVolume(context.Background(), unpublish); err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+	}
+
+	if _, err := os.Stat(req.TargetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected target file to be removed, got: %v", err)
+	}
+	log := mounter.GetLog()
+	if len(log) != 1 || log[0].Action != mountutils.FakeActionUnmount || log[0].Target != req.TargetPath {
+		t.Fatalf("expected exactly one unmount of %q, got %+v", req.TargetPath, log)
+	}
+}
+
+func TestNodeUnpublishVolumeCleanupFailureReturnsInternal(t *testing.T) {
+	target := realPath(t, t.TempDir())
+	mounter := mountutils.NewFakeMounter(nil)
+	mounter.MountCheckErrors = map[string]error{target: errors.New("mount check failed")}
+	node := newTestNodeServer(t, mounter)
+
+	_, err := node.NodeUnpublishVolume(context.Background(), &csi.NodeUnpublishVolumeRequest{VolumeId: testVolumeID, TargetPath: target})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected Internal, got: %v", err)
+	}
+}
+
+func TestNodeUnstageVolumeRawBlockSucceeds(t *testing.T) {
+	// kubelet creates the raw block staging directory; nothing is mounted on it
+	staging := filepath.Join(realPath(t, t.TempDir()), "staging")
+	if err := os.MkdirAll(staging, 0750); err != nil {
+		t.Fatalf("failed to create staging path: %v", err)
+	}
+	mounter := mountutils.NewFakeMounter(nil)
+	node := newTestNodeServer(t, mounter)
+	req := &csi.NodeUnstageVolumeRequest{VolumeId: testVolumeID, StagingTargetPath: staging}
+
+	for i := 0; i < 2; i++ {
+		if _, err := node.NodeUnstageVolume(context.Background(), req); err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+	}
+
+	if _, err := os.Stat(staging); !os.IsNotExist(err) {
+		t.Fatalf("expected staging path to be removed, got: %v", err)
+	}
+	if log := mounter.GetLog(); len(log) != 0 {
+		t.Fatalf("expected no mount actions, got %+v", log)
+	}
+}
+
+func TestNodeUnstageVolumeCleanupFailureReturnsInternal(t *testing.T) {
+	staging := realPath(t, t.TempDir())
+	mounter := mountutils.NewFakeMounter(nil)
+	mounter.MountCheckErrors = map[string]error{staging: errors.New("mount check failed")}
+	node := newTestNodeServer(t, mounter)
+
+	_, err := node.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{VolumeId: testVolumeID, StagingTargetPath: staging})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected Internal, got: %v", err)
+	}
+}
