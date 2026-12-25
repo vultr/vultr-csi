@@ -540,10 +540,48 @@ func (n *VultrNodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeG
 	})
 	log.Info("NodeGetVolumeStats: called")
 
-	statfs := &unix.Statfs_t{}
-	err := unix.Statfs(volumePath, statfs)
+	isBlock, err := n.isBlockDevice(volumePath)
 	if err != nil {
-		return nil, err
+		if os.IsNotExist(err) {
+			return nil, status.Errorf(codes.NotFound, "NodeGetVolumeStats: volume path %q does not exist", volumePath)
+		}
+		return nil, status.Errorf(codes.Internal, "NodeGetVolumeStats: failed to check volume path %q: %v", volumePath, err)
+	}
+
+	if isBlock {
+		return n.blockVolumeStats(log, volumePath)
+	}
+
+	return filesystemVolumeStats(log, volumePath)
+}
+
+// blockVolumeStats reports the capacity of a raw block volume. Only the total
+// is known: usage of a raw device is owned by its consumer.
+func (n *VultrNodeServer) blockVolumeStats(log *logrus.Entry, volumePath string) (*csi.NodeGetVolumeStatsResponse, error) {
+	totalBytes, err := n.getBlockSizeBytes(volumePath)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "NodeGetVolumeStats: failed to determine block device size for %q: %v", volumePath, err)
+	}
+
+	log.WithFields(logrus.Fields{
+		"volume_mode": volumeModeBlock,
+		"bytes_total": totalBytes,
+	}).Info("NodeGetVolumeStats: node capacity statistics retrieved")
+
+	return &csi.NodeGetVolumeStatsResponse{
+		Usage: []*csi.VolumeUsage{
+			{
+				Total: totalBytes,
+				Unit:  csi.VolumeUsage_BYTES,
+			},
+		},
+	}, nil
+}
+
+func filesystemVolumeStats(log *logrus.Entry, volumePath string) (*csi.NodeGetVolumeStatsResponse, error) {
+	statfs := &unix.Statfs_t{}
+	if err := unix.Statfs(volumePath, statfs); err != nil {
+		return nil, status.Errorf(codes.Internal, "NodeGetVolumeStats: failed to stat filesystem at %q: %v", volumePath, err)
 	}
 
 	availableBytes := int64(statfs.Bavail) * int64(statfs.Bsize)                    //nolint:unconvert,nolintlint // Required on 32-bit builds.
@@ -591,30 +629,70 @@ func (n *VultrNodeServer) NodeExpandVolume(ctx context.Context, req *csi.NodeExp
 		return nil, status.Error(codes.InvalidArgument, "NodeExpandVolume: volume path must be provided")
 	}
 
-	n.Driver.log.Logger.WithFields(logrus.Fields{
+	requiredBytes := req.GetCapacityRange().GetRequiredBytes()
+	log := n.Driver.log.WithFields(logrus.Fields{
 		"volume_id":      req.VolumeId,
 		"volume_path":    req.VolumePath,
-		"required_bytes": req.CapacityRange.RequiredBytes,
-	}).Info("NodeExpandVolume: called")
+		"required_bytes": requiredBytes,
+	})
+	log.Info("NodeExpandVolume: called")
 
-	devicePath, _, err := mountutils.GetDeviceNameFromMount(mountutils.New(""), req.VolumePath)
+	capacityBytes, isBlock, err := n.rawBlockExpandCapacity(req)
 	if err != nil {
-		return nil, fmt.Errorf("NodeExpandVolume: failed to determine mount path for %s: %s", req.VolumePath, err)
+		return nil, err
+	}
+	if isBlock {
+		log.WithFields(logrus.Fields{
+			"volume_mode": volumeModeBlock,
+			"bytes_total": capacityBytes,
+		}).Info("NodeExpandVolume: skipping filesystem expansion for raw block volume")
+		return &csi.NodeExpandVolumeResponse{CapacityBytes: capacityBytes}, nil
 	}
 
-	n.Driver.log.Logger.WithFields(logrus.Fields{
-		"volume_id":      req.VolumeId,
-		"volume_path":    req.VolumePath,
-		"required_bytes": req.CapacityRange.RequiredBytes,
-	}).Infof("NodeExpandVolume: attempting to resize devicepath: %s", devicePath)
+	devicePath, _, err := mountutils.GetDeviceNameFromMount(n.Driver.mounter.Interface, req.VolumePath)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "NodeExpandVolume: failed to determine mount path for %s: %v", req.VolumePath, err)
+	}
+
+	log.Infof("NodeExpandVolume: attempting to resize devicepath: %s", devicePath)
 
 	if _, err := n.Driver.resizer.Resize(devicePath, req.VolumePath); err != nil {
 		return nil, status.Error(codes.Internal, fmt.Sprintf("NodeExpandVolume: failed to resize volume: %s", err))
 	}
 
 	return &csi.NodeExpandVolumeResponse{
-		CapacityBytes: req.CapacityRange.RequiredBytes,
+		CapacityBytes: requiredBytes,
 	}, nil
+}
+
+// rawBlockExpandCapacity reports whether the volume being expanded is a raw
+// block volume, and if so the capacity to report. Raw block volumes have no
+// filesystem to grow. The capability is authoritative when provided;
+// otherwise the volume path is inspected.
+func (n *VultrNodeServer) rawBlockExpandCapacity(req *csi.NodeExpandVolumeRequest) (int64, bool, error) {
+	if capability := req.GetVolumeCapability(); capability != nil {
+		if capability.GetBlock() == nil {
+			return 0, false, nil
+		}
+		return req.GetCapacityRange().GetRequiredBytes(), true, nil
+	}
+
+	isBlock, err := n.isBlockDevice(req.VolumePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, status.Errorf(codes.NotFound, "NodeExpandVolume: volume path %q does not exist", req.VolumePath)
+		}
+		return 0, false, status.Errorf(codes.Internal, "NodeExpandVolume: failed to determine if %q is a block device: %v", req.VolumePath, err)
+	}
+	if !isBlock {
+		return 0, false, nil
+	}
+
+	size, err := n.getBlockSizeBytes(req.VolumePath)
+	if err != nil {
+		return 0, false, status.Errorf(codes.Internal, "NodeExpandVolume: failed to get block size for %q: %v", req.VolumePath, err)
+	}
+	return size, true, nil
 }
 
 // NodeGetCapabilities provides the node capabilities

@@ -649,3 +649,172 @@ func TestNodeUnstageVolumeCleanupFailureReturnsInternal(t *testing.T) {
 		t.Fatalf("expected Internal, got: %v", err)
 	}
 }
+
+func TestNodeGetVolumeStatsRawBlock(t *testing.T) {
+	const wantBytes int64 = 42949672960
+	volumePath := filepath.Join(realPath(t, t.TempDir()), "pod-uid")
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+
+	var sized []string
+	node.isBlockDevice = func(string) (bool, error) { return true, nil }
+	node.getBlockSizeBytes = func(path string) (int64, error) {
+		sized = append(sized, path)
+		return wantBytes, nil
+	}
+
+	resp, err := node.NodeGetVolumeStats(context.Background(), &csi.NodeGetVolumeStatsRequest{VolumeId: testVolumeID, VolumePath: volumePath})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(sized) != 1 || sized[0] != volumePath {
+		t.Fatalf("expected getBlockSizeBytes(%q), got %v", volumePath, sized)
+	}
+	usage := resp.GetUsage()
+	if len(usage) != 1 {
+		t.Fatalf("expected exactly one usage entry for raw block, got %+v", usage)
+	}
+	if usage[0].GetUnit() != csi.VolumeUsage_BYTES || usage[0].GetTotal() != wantBytes ||
+		usage[0].GetAvailable() != 0 || usage[0].GetUsed() != 0 {
+		t.Fatalf("expected BYTES total=%d only, got %+v", wantBytes, usage[0])
+	}
+}
+
+func TestNodeGetVolumeStatsRawBlockSizeErrorReturnsInternal(t *testing.T) {
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+	node.isBlockDevice = func(string) (bool, error) { return true, nil }
+	node.getBlockSizeBytes = func(string) (int64, error) { return 0, errors.New("seek failed") }
+
+	_, err := node.NodeGetVolumeStats(context.Background(), &csi.NodeGetVolumeStatsRequest{VolumeId: testVolumeID, VolumePath: t.TempDir()})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("expected Internal, got: %v", err)
+	}
+}
+
+func TestNodeGetVolumeStatsNotFound(t *testing.T) {
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+
+	_, err := node.NodeGetVolumeStats(context.Background(), &csi.NodeGetVolumeStatsRequest{
+		VolumeId:   testVolumeID,
+		VolumePath: filepath.Join(t.TempDir(), "missing"),
+	})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound, got: %v", err)
+	}
+}
+
+func TestNodeGetVolumeStatsFilesystem(t *testing.T) {
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+
+	resp, err := node.NodeGetVolumeStats(context.Background(), &csi.NodeGetVolumeStatsRequest{VolumeId: testVolumeID, VolumePath: t.TempDir()})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	usage := resp.GetUsage()
+	if len(usage) != 2 {
+		t.Fatalf("expected BYTES and INODES usage entries, got %+v", usage)
+	}
+	if usage[0].GetUnit() != csi.VolumeUsage_BYTES || usage[0].GetTotal() <= 0 {
+		t.Fatalf("expected positive BYTES total, got %+v", usage[0])
+	}
+	if usage[1].GetUnit() != csi.VolumeUsage_INODES {
+		t.Fatalf("expected INODES usage entry, got %+v", usage[1])
+	}
+}
+
+func TestNodeExpandVolumeRawBlockViaCapability(t *testing.T) {
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+	node.isBlockDevice = func(string) (bool, error) {
+		t.Fatal("device detection must not be needed when the capability is Block")
+		return false, nil
+	}
+
+	resp, err := node.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+		VolumeId:         testVolumeID,
+		VolumePath:       filepath.Join(t.TempDir(), "pod-uid"),
+		VolumeCapability: blockVolumeCapability(),
+		CapacityRange:    nil,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.GetCapacityBytes() != 0 {
+		t.Fatalf("expected CapacityBytes=0 without a capacity range, got %d", resp.GetCapacityBytes())
+	}
+	if calls := fakeExecOf(node).CommandCalls; calls != 0 {
+		t.Fatalf("expected no resize commands for raw block, got %d", calls)
+	}
+}
+
+func TestNodeExpandVolumeRawBlockViaDeviceDetection(t *testing.T) {
+	const wantBytes int64 = 85899345920
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+	node.isBlockDevice = func(string) (bool, error) { return true, nil }
+	node.getBlockSizeBytes = func(string) (int64, error) { return wantBytes, nil }
+
+	resp, err := node.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+		VolumeId:      testVolumeID,
+		VolumePath:    filepath.Join(t.TempDir(), "pod-uid"),
+		CapacityRange: &csi.CapacityRange{RequiredBytes: 80 * gibiByte},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.GetCapacityBytes() != wantBytes {
+		t.Fatalf("expected CapacityBytes=%d, got %d", wantBytes, resp.GetCapacityBytes())
+	}
+	if calls := fakeExecOf(node).CommandCalls; calls != 0 {
+		t.Fatalf("expected no resize commands for raw block, got %d", calls)
+	}
+}
+
+func TestNodeExpandVolumeNotFound(t *testing.T) {
+	node := newTestNodeServer(t, mountutils.NewFakeMounter(nil))
+
+	_, err := node.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+		VolumeId:   testVolumeID,
+		VolumePath: filepath.Join(t.TempDir(), "missing"),
+	})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound, got: %v", err)
+	}
+}
+
+func TestNodeExpandVolumeFilesystemResizesMountedDevice(t *testing.T) {
+	volumePath := realPath(t, t.TempDir())
+	mounter := mountutils.NewFakeMounter([]mountutils.MountPoint{{Device: testDevicePath, Path: volumePath, Type: "ext4"}})
+	node := newTestNodeServer(t, mounter)
+
+	var commands [][]string
+	scripted := func(output string) testingexec.FakeCommandAction {
+		return func(cmd string, args ...string) exec.Cmd {
+			commands = append(commands, append([]string{cmd}, args...))
+			return testingexec.InitFakeCmd(&testingexec.FakeCmd{
+				CombinedOutputScript: []testingexec.FakeAction{
+					func() ([]byte, []byte, error) { return []byte(output), nil, nil },
+				},
+			}, cmd, args...)
+		}
+	}
+	fakeExecOf(node).CommandScript = []testingexec.FakeCommandAction{
+		scripted("DEVNAME=" + testDevicePath + "\nTYPE=ext4\n"), // blkid
+		scripted(""), // resize2fs
+	}
+
+	resp, err := node.NodeExpandVolume(context.Background(), &csi.NodeExpandVolumeRequest{
+		VolumeId:         testVolumeID,
+		VolumePath:       volumePath,
+		VolumeCapability: mountVolumeCapability("ext4"),
+		CapacityRange:    &csi.CapacityRange{RequiredBytes: 80 * gibiByte},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.GetCapacityBytes() != 80*gibiByte {
+		t.Fatalf("expected CapacityBytes=%d, got %d", 80*gibiByte, resp.GetCapacityBytes())
+	}
+	if len(commands) != 2 || commands[1][0] != "resize2fs" || commands[1][1] != testDevicePath {
+		t.Fatalf("expected resize2fs %s using the driver's mounter, got %v", testDevicePath, commands)
+	}
+}
