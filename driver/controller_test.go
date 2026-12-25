@@ -577,3 +577,49 @@ func TestControllerPublishBlockVolumeWithRawBlockCapability(t *testing.T) {
 		t.Fatalf("expected block storage publish context, got %+v", res.GetPublishContext())
 	}
 }
+
+func TestControllerExpandVolumeNodeExpansionRequired(t *testing.T) {
+	tests := []struct {
+		name              string
+		cap               *csi.VolumeCapability
+		wantNodeExpansion bool
+	}{
+		{
+			name:              "filesystem block storage requires node expansion",
+			cap:               mountCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			wantNodeExpansion: true,
+		},
+		{
+			name:              "raw block storage skips node expansion",
+			cap:               rawBlockCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			wantNodeExpansion: false,
+		},
+		{
+			name:              "nil capability defaults to node expansion for block storage",
+			cap:               nil,
+			wantNodeExpansion: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := NewFakeVultrControllerServer(tc.name)
+			resp, err := controller.ControllerExpandVolume(context.Background(), &csi.ControllerExpandVolumeRequest{
+				VolumeId: "c56c7b6e-15c2-445e-9a5d-1063ab5828ec",
+				CapacityRange: &csi.CapacityRange{
+					RequiredBytes: 80 * gibiByte,
+				},
+				VolumeCapability: tc.cap,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resp.GetCapacityBytes() != 80*gibiByte {
+				t.Fatalf("expected CapacityBytes=%d, got %d", 80*gibiByte, resp.GetCapacityBytes())
+			}
+			if resp.GetNodeExpansionRequired() != tc.wantNodeExpansion {
+				t.Fatalf("expected NodeExpansionRequired=%v, got %v", tc.wantNodeExpansion, resp.GetNodeExpansionRequired())
+			}
+		})
+	}
+}

@@ -757,7 +757,11 @@ func (c *VultrControllerServer) ControllerExpandVolume(ctx context.Context, req 
 		return nil, status.Errorf(codes.Internal, "ControllerExpandVolume: unable to update storage: %v", err.Error())
 	}
 
+	// Raw block volumes have no filesystem to grow on the node.
 	nodeExpansion := sh.StorageType == "block"
+	if req.GetVolumeCapability().GetBlock() != nil {
+		nodeExpansion = false
+	}
 
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: newSizeBytes, NodeExpansionRequired: nodeExpansion}, nil
 }
