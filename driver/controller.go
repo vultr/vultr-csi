@@ -94,7 +94,7 @@ func (c *VultrControllerServer) CreateVolume(ctx context.Context, req *csi.Creat
 		return nil, status.Errorf(codes.Internal, "CreateVolume: cannot initialize vultr storage handler: %v", err.Error())
 	}
 
-	if err := validateCapabilities(req.VolumeCapabilities, sh.Capabilities); err != nil {
+	if err := validateCapabilities(req.VolumeCapabilities, sh.Capabilities, sh.StorageType); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume: requested capability is not compatible: %v", err)
 	}
 
@@ -304,6 +304,10 @@ func (c *VultrControllerServer) ControllerPublishVolume(ctx context.Context, req
 		return nil, status.Errorf(codes.Internal, "ControllerPublishVolume: could not find storage handler for storage. %v", err.Error())
 	}
 
+	if err := validateCapabilities([]*csi.VolumeCapability{req.VolumeCapability}, sh.Capabilities, sh.StorageType); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "ControllerPublishVolume: requested capability is not compatible: %v", err)
+	}
+
 	if _, _, bmErr := c.Driver.client.BareMetalServer.Get(ctx, req.NodeId); bmErr == nil && storageExisting.StorageType == "block" {
 		return nil, status.Errorf(codes.InvalidArgument, "ControllerPublishVolume: node ID %s block storage is not supported on bm servers.", req.NodeId)
 	}
@@ -449,10 +453,37 @@ func (c *VultrControllerServer) ValidateVolumeCapabilities(ctx context.Context, 
 		return nil, status.Error(codes.InvalidArgument, "ValidateVolumeCapabilities: volume ID is missing")
 	}
 
-	if req.VolumeCapabilities == nil {
+	if len(req.VolumeCapabilities) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "ValidateVolumeCapabilities: volume Capabilities is missing")
 	}
 
+	c.Driver.log.WithFields(logrus.Fields{
+		"volume-id":    req.VolumeId,
+		"capabilities": req.VolumeCapabilities,
+		"parameters":   req.Parameters,
+	}).Info("ValidateVolumeCapabilites: called")
+
+	sh, err := c.getValidationStorageHandler(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validateCapabilities(req.VolumeCapabilities, sh.Capabilities, sh.StorageType); err != nil {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: err.Error()}, nil
+	}
+
+	return &csi.ValidateVolumeCapabilitiesResponse{
+		Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: req.VolumeCapabilities},
+	}, nil
+}
+
+// getValidationStorageHandler returns the storage handler for the volume being
+// validated. When the request carries no storage parameters (e.g. statically
+// provisioned volumes), the storage type is discovered from the volume ID.
+func (c *VultrControllerServer) getValidationStorageHandler(
+	ctx context.Context,
+	req *csi.ValidateVolumeCapabilitiesRequest,
+) (*vultrstorage.VultrStorageHandler, error) {
 	diskType := strings.ToLower(req.Parameters["disk_type"])
 	storageType := strings.ToLower(req.Parameters["storage_type"])
 	blockType := strings.ToLower(req.Parameters["block_type"])
@@ -468,11 +499,13 @@ func (c *VultrControllerServer) ValidateVolumeCapabilities(ctx context.Context, 
 		}
 	}
 
-	c.Driver.log.WithFields(logrus.Fields{
-		"volume-id":    req.VolumeId,
-		"capabilities": req.VolumeCapabilities,
-		"parameters":   req.Parameters,
-	}).Info("ValidateVolumeCapabilites: called")
+	if storageType == "" {
+		sh, _, err := c.getStorageByID(ctx, req.VolumeId)
+		if err != nil {
+			return nil, status.Errorf(codes.NotFound, "ValidateVolumeCapabilities: cannot get volume: %v", err.Error())
+		}
+		return sh, nil
+	}
 
 	sh, err := vultrstorage.NewVultrStorageHandler(c.Driver.client, storageType, diskType, false)
 	if err != nil {
@@ -480,12 +513,10 @@ func (c *VultrControllerServer) ValidateVolumeCapabilities(ctx context.Context, 
 	}
 
 	if _, err := sh.Operations.Get(ctx, req.VolumeId); err != nil {
-		return nil, status.Errorf(codes.NotFound, "cannot get volume: %v", err.Error())
+		return nil, status.Errorf(codes.NotFound, "ValidateVolumeCapabilities: cannot get volume: %v", err.Error())
 	}
 
-	return &csi.ValidateVolumeCapabilitiesResponse{
-		Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: sh.Capabilities},
-	}, nil
+	return sh, nil
 }
 
 // ListVolumes performs the list volume function
@@ -726,7 +757,11 @@ func (c *VultrControllerServer) ControllerExpandVolume(ctx context.Context, req 
 		return nil, status.Errorf(codes.Internal, "ControllerExpandVolume: unable to update storage: %v", err.Error())
 	}
 
+	// Raw block volumes have no filesystem to grow on the node.
 	nodeExpansion := sh.StorageType == "block"
+	if req.GetVolumeCapability().GetBlock() != nil {
+		nodeExpansion = false
+	}
 
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: newSizeBytes, NodeExpansionRequired: nodeExpansion}, nil
 }
@@ -737,22 +772,23 @@ func (c *VultrControllerServer) ControllerGetVolume(ctx context.Context, request
 }
 
 // validateCapabilities compares the requested capabilities with the supported
-// capabilities and returning false if not supported. Currently, only the
-// AccessMode capability is relevant and checked.
-func validateCapabilities(reqCaps, storageCaps []*csi.VolumeCapability) error {
-	for i := range reqCaps {
-		if reqCaps[i] == nil {
+// capabilities and returns an error if not supported. The AccessMode must match
+// one supported by the storage, and the raw block AccessType is only allowed
+// for block storage (VFS is a shared filesystem with no block device).
+func validateCapabilities(reqCaps, storageCaps []*csi.VolumeCapability, storageType string) error {
+	for _, reqCap := range reqCaps {
+		if reqCap == nil {
 			return fmt.Errorf("requested capability missing")
 		}
 
-		accessMode := reqCaps[i].GetAccessMode()
+		accessMode := reqCap.GetAccessMode()
 		if accessMode == nil {
 			return fmt.Errorf("requested capability access mode is missing")
 		}
 
 		var modeMatch bool
-		for j := range storageCaps {
-			if accessMode.GetMode() == storageCaps[j].AccessMode.GetMode() {
+		for _, storageCap := range storageCaps {
+			if accessMode.GetMode() == storageCap.GetAccessMode().GetMode() {
 				modeMatch = true
 			}
 		}
@@ -761,18 +797,28 @@ func validateCapabilities(reqCaps, storageCaps []*csi.VolumeCapability) error {
 			return fmt.Errorf("requested capability access mode is not supported")
 		}
 
-		accessType := reqCaps[i].GetAccessType()
-		if accessType != nil {
-			switch accessType.(type) {
-			case *csi.VolumeCapability_Block:
-			case *csi.VolumeCapability_Mount:
-			default:
-				return fmt.Errorf("requested capability is not supported: %v", accessType)
-			}
+		if err := validateAccessType(reqCap.GetAccessType(), storageType); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+// validateAccessType checks the requested AccessType against the storage type.
+// A nil AccessType is accepted for backwards compatibility.
+func validateAccessType(accessType any, storageType string) error {
+	switch accessType.(type) {
+	case nil, *csi.VolumeCapability_Mount:
+		return nil
+	case *csi.VolumeCapability_Block:
+		if storageType != "block" {
+			return fmt.Errorf("raw block volume capability is not supported for storage type %q", storageType)
+		}
+		return nil
+	default:
+		return fmt.Errorf("requested capability is not supported: %v", accessType)
+	}
 }
 
 func getStorageBytes(capRange *csi.CapacityRange, sh *vultrstorage.VultrStorageHandler) (int64, error) {
