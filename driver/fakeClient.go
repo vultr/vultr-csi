@@ -78,7 +78,7 @@ func (f *fakeBS) Get(ctx context.Context, blockID string) (*govultr.BlockStorage
 }
 
 func (f *fakeBS) Update(ctx context.Context, blockID string, blockReq *govultr.BlockStorageUpdate) error {
-	panic("implement me")
+	return nil
 }
 
 func (f *fakeBS) Delete(ctx context.Context, blockID string) error {
@@ -276,7 +276,7 @@ func (f *fakeVFS) List(ctx context.Context, options *govultr.ListOptions) ([]gov
 }
 
 func (f *fakeVFS) AttachmentList(ctx context.Context, vfsID string) ([]govultr.VirtualFileSystemStorageAttachment, *http.Response, error) {
-	panic("implement me")
+	return nil, nil, nil
 }
 
 func (f *fakeVFS) AttachmentGet(ctx context.Context, vfsID, targetID string) (*govultr.VirtualFileSystemStorageAttachment, *http.Response, error) {

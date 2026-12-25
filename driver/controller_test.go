@@ -9,6 +9,9 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/sirupsen/logrus"
 	"github.com/vultr/govultr/v3"
+	"github.com/vultr/vultr-csi/internal/vultrstorage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -386,5 +389,191 @@ func TestControllerUnpublishBlockVolume(t *testing.T) {
 
 	if !reflect.DeepEqual(res, expected) {
 		t.Errorf("expected %+v got %+v", res, expected)
+	}
+}
+
+func rawBlockCapability(mode csi.VolumeCapability_AccessMode_Mode) *csi.VolumeCapability {
+	return &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
+	}
+}
+
+func mountCapability(mode csi.VolumeCapability_AccessMode_Mode) *csi.VolumeCapability {
+	return &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
+	}
+}
+
+func TestControllerCreateBlockVolumeWithRawBlockCapability(t *testing.T) {
+	controller := NewFakeVultrControllerServer("create raw block volume")
+
+	res, err := controller.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name: "raw-block-vol",
+		Parameters: map[string]string{
+			"storage_type": "block",
+			"disk_type":    "nvme",
+		},
+		VolumeCapabilities: []*csi.VolumeCapability{
+			rawBlockCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if res.GetVolume().GetVolumeId() == "" {
+		t.Fatalf("expected volume ID in response, got: %+v", res)
+	}
+}
+
+func TestControllerCreateVFSVolumeRejectsRawBlockCapability(t *testing.T) {
+	controller := NewFakeVultrControllerServer("reject raw block on vfs")
+
+	_, err := controller.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name: "vfs-block-vol",
+		Parameters: map[string]string{
+			"storage_type": "vfs",
+			"disk_type":    "nvme",
+		},
+		VolumeCapabilities: []*csi.VolumeCapability{
+			rawBlockCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+		},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument, got: %v", err)
+	}
+}
+
+func TestControllerValidateVolumeCapabilities(t *testing.T) {
+	const volumeID = "c56c7b6e-15c2-445e-9a5d-1063ab5828ec"
+
+	tests := []struct {
+		name          string
+		storageType   string
+		diskType      string
+		cap           *csi.VolumeCapability
+		wantConfirmed bool
+	}{
+		{
+			name:          "block storage accepts raw block",
+			storageType:   "block",
+			diskType:      "nvme",
+			cap:           rawBlockCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			wantConfirmed: true,
+		},
+		{
+			name:          "block storage accepts mount",
+			storageType:   "block",
+			diskType:      "nvme",
+			cap:           mountCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			wantConfirmed: true,
+		},
+		{
+			name:          "block storage rejects unsupported access mode",
+			storageType:   "block",
+			diskType:      "nvme",
+			cap:           mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+			wantConfirmed: false,
+		},
+		{
+			name:          "vfs storage rejects raw block",
+			storageType:   "vfs",
+			diskType:      "nvme",
+			cap:           rawBlockCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+			wantConfirmed: false,
+		},
+		{
+			name:          "vfs storage accepts mount",
+			storageType:   "vfs",
+			diskType:      "nvme",
+			cap:           mountCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+			wantConfirmed: true,
+		},
+		{
+			name:          "empty parameters resolves volume by ID",
+			cap:           rawBlockCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			wantConfirmed: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := NewFakeVultrControllerServer(tc.name)
+			params := map[string]string{}
+			if tc.storageType != "" {
+				params["storage_type"] = tc.storageType
+			}
+			if tc.diskType != "" {
+				params["disk_type"] = tc.diskType
+			}
+			resp, err := controller.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+				VolumeId:           volumeID,
+				Parameters:         params,
+				VolumeCapabilities: []*csi.VolumeCapability{tc.cap},
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantConfirmed {
+				if resp.GetConfirmed() == nil {
+					t.Fatalf("expected Confirmed response, got message=%q", resp.GetMessage())
+				}
+				if !reflect.DeepEqual(resp.GetConfirmed().GetVolumeCapabilities(), []*csi.VolumeCapability{tc.cap}) {
+					t.Fatalf("expected confirmed capabilities to echo request, got %+v", resp.GetConfirmed().GetVolumeCapabilities())
+				}
+			}
+			if !tc.wantConfirmed {
+				if resp.GetConfirmed() != nil {
+					t.Fatalf("expected unconfirmed response, got Confirmed=%+v", resp.GetConfirmed())
+				}
+				if resp.GetMessage() == "" {
+					t.Fatal("expected a message explaining why capabilities were not confirmed")
+				}
+			}
+		})
+	}
+}
+
+func TestControllerValidateVolumeCapabilitiesRequiresCapabilities(t *testing.T) {
+	controller := NewFakeVultrControllerServer("validate requires capabilities")
+
+	_, err := controller.ValidateVolumeCapabilities(context.Background(), &csi.ValidateVolumeCapabilitiesRequest{
+		VolumeId:           "c56c7b6e-15c2-445e-9a5d-1063ab5828ec",
+		VolumeCapabilities: []*csi.VolumeCapability{},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument, got: %v", err)
+	}
+}
+
+func TestControllerPublishVFSVolumeRejectsRawBlockCapability(t *testing.T) {
+	controller := NewFakeVultrControllerServer("reject raw block publish on vfs")
+	volumeID := "c56c7b6e-15c2-445e-9a5d-1063ab5828ec"
+	controller.indexStorage(&vultrstorage.VultrStorage{ID: volumeID, Label: "test-vfs", StorageType: "vfs"})
+
+	_, err := controller.ControllerPublishVolume(context.Background(), &csi.ControllerPublishVolumeRequest{
+		NodeId:           "245bb2fe-b55c-44a0-9a1e-ab80e4b5f088",
+		VolumeId:         volumeID,
+		VolumeCapability: rawBlockCapability(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument, got: %v", err)
+	}
+}
+
+func TestControllerPublishBlockVolumeWithRawBlockCapability(t *testing.T) {
+	controller := NewFakeVultrControllerServer("publish raw block volume")
+
+	res, err := controller.ControllerPublishVolume(context.Background(), &csi.ControllerPublishVolumeRequest{
+		NodeId:           "245bb2fe-b55c-44a0-9a1e-ab80e4b5f088",
+		VolumeId:         "c56c7b6e-15c2-445e-9a5d-1063ab5828ec",
+		VolumeCapability: rawBlockCapability(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if res.GetPublishContext()["storage_type"] != "block" {
+		t.Fatalf("expected block storage publish context, got %+v", res.GetPublishContext())
 	}
 }
