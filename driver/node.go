@@ -25,6 +25,7 @@ const (
 
 	maxVolumesPerNode = 11
 
+	volumeModeBlock      = "block"
 	volumeModeFilesystem = "filesystem"
 )
 
@@ -95,7 +96,7 @@ func defaultGetBlockSizeBytes(path string) (int64, error) {
 
 // NodeStageVolume perpares the node for the new volume to be mounted. This is
 // executed after the ControllerPublishVolume and before the NodePublishVolume.
-func (n *VultrNodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) { //nolint:gocyclo,lll,funlen
+func (n *VultrNodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	if req.VolumeId == "" {
 		return nil, status.Error(codes.InvalidArgument, "NodeStageVolume: Volume ID must be provided")
 	}
@@ -108,199 +109,228 @@ func (n *VultrNodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStag
 		return nil, status.Error(codes.InvalidArgument, "NodeStageVolume: Volume Capability must be provided")
 	}
 
-	n.Driver.log.WithFields(logrus.Fields{
+	log := n.Driver.log.WithFields(logrus.Fields{
 		"volume":   req.VolumeId,
 		"target":   req.StagingTargetPath,
 		"capacity": req.VolumeCapability,
-	}).Info("NodeStageVolume: called")
+	})
+	log.Info("NodeStageVolume: called")
 
 	publishContext := req.GetPublishContext()
 	mountVolName := publishContext["mount_vol_name"]
-	storageType := publishContext["storage_type"]
+	storageType := storageTypeFromContext(publishContext)
 
-	// A workaround default storage type of 'block'
-	// Attach only gets new publish context when the volume is not already
-	// attached to the node. That should only happen to existing block storage
-	// volumes
-	if storageType == "" {
-		storageType = "block"
+	switch req.VolumeCapability.GetAccessType().(type) {
+	case *csi.VolumeCapability_Block:
+		if err := n.stageRawBlockVolume(log, storageType, mountVolName); err != nil {
+			return nil, err
+		}
+	case *csi.VolumeCapability_Mount:
+		if err := n.stageMountVolume(log, req, storageType, mountVolName); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, status.Error(codes.InvalidArgument, "NodeStageVolume: unsupported volume capability access type")
 	}
 
-	source := ""
+	log.Info("NodeStageVolume: volume staged")
+	return &csi.NodeStageVolumeResponse{}, nil
+}
+
+// storageTypeFromContext returns the storage type from the publish context.
+// A workaround default storage type of 'block' is used when it is missing.
+// Attach only gets new publish context when the volume is not already
+// attached to the node. That should only happen to existing block storage
+// volumes.
+func storageTypeFromContext(publishContext map[string]string) string {
+	if storageType := publishContext["storage_type"]; storageType != "" {
+		return storageType
+	}
+	return "block"
+}
+
+// stageRawBlockVolume ensures the raw block device for the volume is present
+// on the node. The device is intentionally neither formatted nor mounted: a
+// raw block consumer (e.g. Ceph BlueStore, LVM, LUKS) owns its contents, and
+// NodePublishVolume bind-mounts the device node directly.
+func (n *VultrNodeServer) stageRawBlockVolume(log *logrus.Entry, storageType, mountVolName string) error {
+	if storageType != "block" {
+		return status.Errorf(codes.InvalidArgument, "NodeStageVolume: raw block volume mode is not supported for storage type %q", storageType)
+	}
+
+	source, err := n.ensureBlockDevice("NodeStageVolume", mountVolName)
+	if err != nil {
+		return err
+	}
+
+	log.WithFields(logrus.Fields{
+		"volume_mode": volumeModeBlock,
+		"source":      source,
+	}).Info("NodeStageVolume: raw block volume staged without formatting")
+	return nil
+}
+
+// ensureBlockDevice links the device for mountVolName (on VKE), resolves its
+// by-id symlink to the kernel device and verifies it is a block device.
+func (n *VultrNodeServer) ensureBlockDevice(method, mountVolName string) (string, error) {
+	if mountVolName == "" {
+		return "", status.Errorf(codes.InvalidArgument, "%s: publish context mount_vol_name must be provided", method)
+	}
+
+	if err := n.linkBySerial(mountVolName); err != nil {
+		return "", status.Errorf(codes.Internal, "%s: device is not accessible with serial %q: %v", method, mountVolName, err)
+	}
+
+	source, err := n.resolveDevicePath(mountVolName)
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "%s: failed to resolve block device with serial %q: %v", method, mountVolName, err)
+	}
+
+	isBlock, err := n.isBlockDevice(source)
+	if err != nil {
+		return "", status.Errorf(codes.Internal, "%s: failed to inspect device %q: %v", method, source, err)
+	}
+	if !isBlock {
+		return "", status.Errorf(codes.Internal, "%s: device %q is not a block device", method, source)
+	}
+
+	return source, nil
+}
+
+// stageMountVolume stages a filesystem volume by mounting it at the staging
+// target path, formatting block storage first if needed.
+func (n *VultrNodeServer) stageMountVolume(log *logrus.Entry, req *csi.NodeStageVolumeRequest, storageType, mountVolName string) error {
 	target := req.StagingTargetPath
-	mountBlk := req.VolumeCapability.GetMount()
-	options := mountBlk.GetMountFlags()
 
-	n.Driver.log.WithFields(logrus.Fields{
-		"volume":   req.VolumeId,
-		"target":   req.StagingTargetPath,
-		"capacity": req.VolumeCapability,
-	}).Infof("NodeStageVolume: creating directory target %s", target)
-
+	log.Infof("NodeStageVolume: creating directory target %s", target)
 	if err := os.MkdirAll(target, mkDirMode); err != nil {
-		return nil, status.Errorf(codes.Internal, "NodeStageVolume: cannot create directory target: %v", err.Error())
+		return status.Errorf(codes.Internal, "NodeStageVolume: cannot create directory target: %v", err.Error())
 	}
-
-	n.Driver.log.WithFields(logrus.Fields{
-		"volume":   req.VolumeId,
-		"target":   req.StagingTargetPath,
-		"capacity": req.VolumeCapability,
-	}).Infof("NodeStageVolume: directory created for target %s", target)
+	log.Infof("NodeStageVolume: directory created for target %s", target)
 
 	switch storageType {
 	case "block":
-		// check and create link for block device if it does not exist
-		if err := n.linkBySerial(mountVolName); err != nil {
-			return nil, status.Errorf(
-				codes.Internal,
-				"NodeStageVolume: device for block volume %q is not accesible with serial %q: %v",
-				req.VolumeId,
-				mountVolName,
-				err,
-			)
-		}
-
-		source = filepath.Join(diskPath, fmt.Sprintf("%s%s", diskPrefix, mountVolName))
-
-		// check for existing mount/staging before attempting format and mount.
-		// if already staged, the plugin must reply ok
-		blockMountExists, err := n.Driver.mounter.IsMountPoint(req.StagingTargetPath)
-		if err != nil {
-			n.Driver.log.WithFields(logrus.Fields{
-				"volume": req.VolumeId,
-				"target": req.StagingTargetPath,
-			}).Warnf("NodeStageVolume: error checking block device staging target path: %s", err.Error())
-		}
-
-		if blockMountExists {
-			n.Driver.log.WithFields(logrus.Fields{
-				"volume": req.VolumeId,
-				"target": req.StagingTargetPath,
-			}).Infof("NodeStageVolume: block device target path already exists and is mounted")
-
-			deviceName, deviceRef, err := mountutils.GetDeviceNameFromMount(n.Driver.mounter.Interface, req.StagingTargetPath)
-			if err != nil {
-				n.Driver.log.WithFields(logrus.Fields{
-					"volume": req.VolumeId,
-					"target": req.StagingTargetPath,
-				}).Warnf("NodeStageVolume: error checking existing block device mount: %s", err.Error())
-			}
-
-			n.Driver.log.WithFields(logrus.Fields{
-				"volume":            req.VolumeId,
-				"target":            req.StagingTargetPath,
-				"device-name":       deviceName,
-				"device-references": deviceRef,
-			}).Infof("NodeStageVolume: block device existing mount details")
-
-			if deviceName == source {
-				n.Driver.log.WithFields(logrus.Fields{
-					"volume": req.VolumeId,
-					"target": req.StagingTargetPath,
-				}).Info("NodeStageVolume: block device is already staged")
-				return &csi.NodeStageVolumeResponse{}, nil
-			}
-		}
-
-		n.Driver.log.WithFields(logrus.Fields{
-			"volume":   req.VolumeId,
-			"target":   req.StagingTargetPath,
-			"capacity": req.VolumeCapability,
-		}).Info("NodeStageVolume: attempting block format and mount")
-
-		fsType := mountBlk.GetFsType()
-		if fsType == "" {
-			fsType = "ext4"
-		}
-
-		if err := n.Driver.mounter.FormatAndMount(source, target, fsType, options); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-
-		if _, err := os.Stat(source); err == nil {
-			needResize, err := n.Driver.resizer.NeedResize(source, target)
-			if err != nil {
-				return nil, status.Errorf(
-					codes.Internal,
-					"NodeStageVolume: could not determine if block volume %q needs to be resized: %v",
-					req.VolumeId,
-					err,
-				)
-			}
-
-			if needResize {
-				n.Driver.log.WithFields(logrus.Fields{
-					"volume":   req.VolumeId,
-					"target":   req.StagingTargetPath,
-					"capacity": req.VolumeCapability,
-				}).Info("NodeStageVolume: resizing block volume")
-
-				if _, err := n.Driver.resizer.Resize(source, target); err != nil {
-					return nil, status.Errorf(codes.Internal, "NodeStageVolume: could not resize block volume %q:  %v", req.VolumeId, err)
-				}
-			}
-		}
+		return n.stageFilesystemBlockVolume(log, req, mountVolName)
 	case "vfs":
-		source = mountVolName
-
-		n.Driver.log.WithFields(logrus.Fields{
-			"volume": req.VolumeId,
-			"target": req.StagingTargetPath,
-		}).Info("NodeStageVolume: attempting vfs mount")
-
-		// check for existing mount/staging before attempting vfs mount.
-		// if already staged, the plugin must reply ok
-		vfsMountExists, err := n.Driver.mounter.IsMountPoint(req.StagingTargetPath)
-		if err != nil {
-			n.Driver.log.WithFields(logrus.Fields{
-				"volume": req.VolumeId,
-				"target": req.StagingTargetPath,
-			}).Warnf("NodeStageVolume: error checking vfs device staging target path: %s", err.Error())
-		}
-
-		if vfsMountExists {
-			n.Driver.log.WithFields(logrus.Fields{
-				"volume": req.VolumeId,
-				"target": req.StagingTargetPath,
-			}).Infof("NodeStageVolume: vfs device target path already exists and is mounted")
-
-			deviceName, deviceRef, err := mountutils.GetDeviceNameFromMount(n.Driver.mounter.Interface, req.StagingTargetPath)
-			if err != nil {
-				n.Driver.log.WithFields(logrus.Fields{
-					"volume": req.VolumeId,
-					"target": req.StagingTargetPath,
-				}).Warnf("NodeStageVolume: error checking existing vfs device mount: %s", err.Error())
-			}
-
-			n.Driver.log.WithFields(logrus.Fields{
-				"volume":            req.VolumeId,
-				"target":            req.StagingTargetPath,
-				"device-name":       deviceName,
-				"device-references": deviceRef,
-			}).Infof("NodeStageVolume: vfs existing device mount details")
-
-			if deviceName == source {
-				n.Driver.log.WithFields(logrus.Fields{
-					"volume": req.VolumeId,
-					"target": req.StagingTargetPath,
-				}).Info("NodeStageVolume: vfs device is already staged")
-				return &csi.NodeStageVolumeResponse{}, nil
-			}
-		}
-
-		if err := n.Driver.mounter.Mount(source, target, "virtiofs", nil); err != nil {
-			return nil, status.Errorf(codes.Internal, "NodeStageVolume: could not mount vfs volume %q: %v", req.VolumeId, err)
-		}
+		return n.stageVFSVolume(log, req.VolumeId, target, mountVolName)
 	default:
-		return nil, status.Errorf(
-			codes.InvalidArgument,
-			"NodeStageVolume: invalid storage type context from controller: %v",
-			storageType,
+		return status.Errorf(codes.InvalidArgument, "NodeStageVolume: invalid storage type context from controller: %v", storageType)
+	}
+}
+
+func (n *VultrNodeServer) stageFilesystemBlockVolume(log *logrus.Entry, req *csi.NodeStageVolumeRequest, mountVolName string) error {
+	target := req.StagingTargetPath
+
+	// check and create link for block device if it does not exist
+	if err := n.linkBySerial(mountVolName); err != nil {
+		return status.Errorf(
+			codes.Internal,
+			"NodeStageVolume: device for block volume %q is not accesible with serial %q: %v",
+			req.VolumeId,
+			mountVolName,
+			err,
 		)
 	}
 
-	n.Driver.log.Info("NodeStageVolume: volume staged")
-	return &csi.NodeStageVolumeResponse{}, nil
+	source := filepath.Join(diskPath, diskPrefix+mountVolName)
+
+	// /proc/mounts reports the kernel device (e.g. /dev/vdb), not the by-id
+	// symlink, so compare against both to recognize an existing staging mount.
+	resolvedSource, err := n.resolveDevicePath(mountVolName)
+	if err != nil {
+		log.Warnf("NodeStageVolume: could not resolve block device symlink: %s", err.Error())
+		resolvedSource = source
+	}
+
+	// if already staged, the plugin must reply ok
+	if n.isMountedFrom(log, target, source, resolvedSource) {
+		log.Info("NodeStageVolume: block device is already staged")
+		return nil
+	}
+
+	log.Info("NodeStageVolume: attempting block format and mount")
+
+	mountBlk := req.VolumeCapability.GetMount()
+	fsType := mountBlk.GetFsType()
+	if fsType == "" {
+		fsType = "ext4"
+	}
+
+	if err := n.Driver.mounter.FormatAndMount(source, target, fsType, mountBlk.GetMountFlags()); err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+
+	return n.resizeIfNeeded(log, req.VolumeId, source, target)
+}
+
+// resizeIfNeeded grows the staged filesystem when the underlying device has
+// been expanded while detached.
+func (n *VultrNodeServer) resizeIfNeeded(log *logrus.Entry, volumeID, source, target string) error {
+	if _, err := os.Stat(source); err != nil {
+		// device symlink not accessible; nothing to resize
+		return nil
+	}
+
+	needResize, err := n.Driver.resizer.NeedResize(source, target)
+	if err != nil {
+		return status.Errorf(codes.Internal, "NodeStageVolume: could not determine if block volume %q needs to be resized: %v", volumeID, err)
+	}
+
+	if needResize {
+		log.Info("NodeStageVolume: resizing block volume")
+		if _, err := n.Driver.resizer.Resize(source, target); err != nil {
+			return status.Errorf(codes.Internal, "NodeStageVolume: could not resize block volume %q:  %v", volumeID, err)
+		}
+	}
+
+	return nil
+}
+
+func (n *VultrNodeServer) stageVFSVolume(log *logrus.Entry, volumeID, target, mountVolName string) error {
+	source := mountVolName
+
+	log.Info("NodeStageVolume: attempting vfs mount")
+
+	// if already staged, the plugin must reply ok
+	if n.isMountedFrom(log, target, source) {
+		log.Info("NodeStageVolume: vfs device is already staged")
+		return nil
+	}
+
+	if err := n.Driver.mounter.Mount(source, target, "virtiofs", nil); err != nil {
+		return status.Errorf(codes.Internal, "NodeStageVolume: could not mount vfs volume %q: %v", volumeID, err)
+	}
+
+	return nil
+}
+
+// isMountedFrom reports whether target is a mount point whose device matches
+// one of sources. Lookup errors are logged and treated as not mounted.
+func (n *VultrNodeServer) isMountedFrom(log *logrus.Entry, target string, sources ...string) bool {
+	mounted, err := n.Driver.mounter.IsMountPoint(target)
+	if err != nil {
+		log.Warnf("NodeStageVolume: error checking staging target path: %s", err.Error())
+	}
+	if !mounted {
+		return false
+	}
+
+	deviceName, deviceRef, err := mountutils.GetDeviceNameFromMount(n.Driver.mounter.Interface, target)
+	if err != nil {
+		log.Warnf("NodeStageVolume: error checking existing device mount: %s", err.Error())
+	}
+
+	log.WithFields(logrus.Fields{
+		"device-name":       deviceName,
+		"device-references": deviceRef,
+	}).Info("NodeStageVolume: staging target path already exists and is mounted")
+
+	for _, source := range sources {
+		if deviceName == source {
+			return true
+		}
+	}
+	return false
 }
 
 // NodeUnstageVolume provides the node volume unstage functionality
