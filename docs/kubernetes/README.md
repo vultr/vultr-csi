@@ -225,6 +225,61 @@ The restored PVC must request at least as much capacity as the source snapshot.
 Deleting a snapshot that uses `vultr-block-storage` also deletes the Vultr
 snapshot. The `vultr-block-storage-retain` class preserves it.
 
+## Raw Block Volumes
+
+Raw block volumes (`volumeMode: Block`) are supported for Vultr Block Storage
+using the `vultr-block-storage`, `vultr-block-storage-hdd`, and their
+`-retain` storage classes. The volume is presented to the container as an
+unformatted block device: the CSI never creates a filesystem on it, which makes
+it suitable for workloads that manage the device themselves, such as Rook-Ceph
+OSDs, LVM, or databases using direct I/O.
+
+Raw block volumes are **not** supported for Vultr VFS (`vultr-vfs-storage`),
+which is a shared filesystem. Such requests are rejected with `InvalidArgument`.
+
+Request a raw block volume by setting `volumeMode: Block` on the claim:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: csi-raw-block-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  volumeMode: Block
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: vultr-block-storage
+```
+
+Then consume it with `volumeDevices` (instead of `volumeMounts`) in the pod:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: raw-block-app
+spec:
+  containers:
+    - name: raw-block-app
+      image: busybox
+      volumeDevices:
+        - devicePath: /dev/xvda
+          name: vultr-raw-volume
+      command: ["sleep", "1000000"]
+  volumes:
+    - name: vultr-raw-volume
+      persistentVolumeClaim:
+        claimName: csi-raw-block-pvc
+```
+
+These manifests are available in [examples/raw-block](examples/raw-block)
+(`pvc.yml` and `pod.yml`). Expanding a raw block claim resizes the Vultr
+volume only; no filesystem resize is performed on the node, and the workload is
+responsible for making use of the additional capacity.
+
 ## Examples
 
 Some example yaml definitions can be found [here](examples)
